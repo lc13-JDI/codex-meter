@@ -4,16 +4,16 @@ import XCTest
 
 @MainActor
 final class RefreshCoordinatorTests: XCTestCase {
-    func testConcurrentTriggersQueueManualRefreshAndVoiceReusesCompletion() {
+    func testCoalescedTriggersSpeakOncePerActualSuccessEvenWhenQuotaIsUnchanged() {
         let fixture = makeFixture(results: [successResult(), successResult()])
         fixture.coordinator.start()
         fixture.coordinator.request(.scheduled)
         fixture.coordinator.request(.manual)
         fixture.coordinator.request(.wake)
-        fixture.coordinator.requestVoiceBroadcast()
+        fixture.coordinator.setVoiceBroadcastEnabled(true)
 
         XCTAssertEqual(fixture.executor.pendingCount, 1)
-        XCTAssertEqual(fixture.diagnostics.coalescedCount, 4)
+        XCTAssertEqual(fixture.diagnostics.coalescedCount, 3)
 
         fixture.executor.completeNext()
 
@@ -27,7 +27,7 @@ final class RefreshCoordinatorTests: XCTestCase {
         fixture.executor.completeNext()
         XCTAssertEqual(fixture.provider.refreshCount, 2)
         XCTAssertEqual(fixture.executor.pendingCount, 0)
-        XCTAssertEqual(fixture.effects.spoken.count, 1)
+        XCTAssertEqual(fixture.effects.spoken.count, 2)
     }
 
     func testManualRefreshPublishesNewWeeklyRecordAfterRunningRead() {
@@ -118,13 +118,87 @@ final class RefreshCoordinatorTests: XCTestCase {
         let fixture = makeFixture(results: [successResult()], cached: cached)
         fixture.coordinator.start()
 
-        fixture.coordinator.requestVoiceBroadcast()
+        fixture.coordinator.setVoiceBroadcastEnabled(true)
         XCTAssertTrue(fixture.effects.spoken.isEmpty)
         XCTAssertEqual(fixture.executor.pendingCount, 1)
 
         fixture.executor.completeNext()
         XCTAssertEqual(fixture.effects.spoken.count, 1)
         XCTAssertEqual(fixture.provider.refreshCount, 1)
+    }
+
+    func testChangingIntervalsResetsOneDeadlineAndQueriesWithVoiceOff() {
+        let fixture = makeFixture(results: Array(repeating: successResult(), count: 4))
+        fixture.coordinator.start()
+        fixture.executor.completeNext()
+
+        for interval in [QueryInterval.oneMinute, .tenMinutes, .fiveMinutes] {
+            fixture.scheduler.advance(by: 20)
+            fixture.coordinator.setQueryInterval(interval)
+            XCTAssertEqual(fixture.executor.pendingCount, 0)
+            fixture.scheduler.advance(by: TimeInterval(interval.rawValue * 60 - 1))
+            XCTAssertEqual(fixture.executor.pendingCount, 0)
+            fixture.scheduler.advance(by: 1)
+            XCTAssertEqual(fixture.executor.pendingCount, 1)
+            fixture.executor.completeNext()
+        }
+        XCTAssertEqual(fixture.provider.triggers, [.startup, .scheduled, .scheduled, .scheduled])
+        XCTAssertTrue(fixture.effects.spoken.isEmpty)
+    }
+
+    func testRunningQuerySchedulesLatestIntervalFromCompletion() {
+        let fixture = makeFixture(results: [successResult()])
+        fixture.coordinator.start()
+        fixture.coordinator.setQueryInterval(.oneMinute)
+        fixture.scheduler.advance(by: 120)
+        fixture.coordinator.setQueryInterval(.tenMinutes)
+        XCTAssertTrue(fixture.scheduler.scheduledIntervals.isEmpty)
+        XCTAssertEqual(fixture.executor.pendingCount, 1)
+        fixture.executor.completeNext()
+        fixture.scheduler.advance(by: 599)
+        XCTAssertEqual(fixture.executor.pendingCount, 0)
+        fixture.scheduler.advance(by: 1)
+        XCTAssertEqual(fixture.executor.pendingCount, 1)
+    }
+
+    func testEnablingWhenIdleWaitsForSuccessAndDisablingDuringQueryStopsSpeech() {
+        let fixture = makeFixture(results: Array(repeating: successResult(), count: 3))
+        fixture.coordinator.start()
+        fixture.executor.completeNext()
+        fixture.coordinator.setVoiceBroadcastEnabled(true)
+        XCTAssertTrue(fixture.effects.spoken.isEmpty)
+        XCTAssertEqual(fixture.executor.pendingCount, 0)
+        fixture.coordinator.request(.wake)
+        fixture.executor.completeNext()
+        XCTAssertEqual(fixture.effects.spoken.count, 1)
+        fixture.coordinator.request(.manual)
+        fixture.coordinator.setVoiceBroadcastEnabled(false)
+        XCTAssertEqual(fixture.effects.stopCount, 1)
+        fixture.executor.completeNext()
+        XCTAssertEqual(fixture.effects.spoken.count, 1)
+        XCTAssertEqual(fixture.effects.notificationCount, 3)
+    }
+
+    func testRestoredOrRetainedDisplayIsSilentUntilScheduledSuccess() {
+        let cached = makeSnapshot(freshness: .fresh)
+        let fixture = makeFixture(results: [
+            QuotaRefreshResult(snapshot: nil, failureDescription: "synthetic failure"),
+            weeklyResult(used: 90, secondsLater: -1),
+            weeklyResult(used: 25, secondsLater: 600)
+        ], cached: cached)
+        fixture.coordinator.setVoiceBroadcastEnabled(true)
+        fixture.coordinator.start()
+        fixture.executor.completeNext()
+        XCTAssertEqual(fixture.coordinator.refreshError, "synthetic failure")
+        XCTAssertEqual(fixture.coordinator.snapshot.freshness, .fresh)
+        fixture.scheduler.advance(by: 300)
+        fixture.executor.completeNext()
+        fixture.coordinator.refreshFreshness()
+        XCTAssertEqual(fixture.coordinator.snapshot.dataUpdatedAt, cached.dataUpdatedAt)
+        XCTAssertTrue(fixture.effects.spoken.isEmpty)
+        fixture.scheduler.advance(by: 300)
+        fixture.executor.completeNext()
+        XCTAssertEqual(fixture.effects.spoken.count, 1)
     }
 
     func testFailuresKeepFiveMinuteRetryInterval() {
@@ -171,7 +245,7 @@ final class RefreshCoordinatorTests: XCTestCase {
 
     func testDisplayClockTicksWithoutProviderAccess() {
         let clock = FakeClock(now: Date(timeIntervalSince1970: 1_700_000_030))
-        let scheduler = FakeScheduler()
+        let scheduler = FakeScheduler(clock: clock)
         let provider = FakeProvider(results: [])
         let displayClock = DisplayClock(clock: clock, scheduler: scheduler)
         var updates: [Date] = []
@@ -364,7 +438,7 @@ final class RefreshCoordinatorTests: XCTestCase {
         let clock = FakeClock(now: Date(timeIntervalSince1970: 1_700_000_000))
         let provider = FakeProvider(results: results)
         let cache = FakeCache(snapshot: cached)
-        let scheduler = FakeScheduler()
+        let scheduler = FakeScheduler(clock: clock)
         let diagnostics = FakeDiagnostics()
         let effects = FakeEffects()
         let executor = ControlledExecutor()
@@ -482,18 +556,32 @@ private final class FakeCache: QuotaSnapshotCaching {
 private final class FakeScheduler: OneShotScheduling {
     var scheduledIntervals: [TimeInterval] = []
     var cancelCount = 0
-    var action: (@MainActor () -> Void)?
+    private let clock: FakeClock
+    private var deadline: Date?
+    private var action: (@MainActor () -> Void)?
+
+    init(clock: FakeClock) { self.clock = clock }
+
+    func advance(by seconds: TimeInterval) {
+        clock.now = clock.now.addingTimeInterval(seconds)
+        if let deadline, deadline <= clock.now { fire() }
+    }
+
     func schedule(after interval: TimeInterval, tolerance: TimeInterval, action: @escaping @MainActor () -> Void) {
+        XCTAssertNil(self.action, "A previous timer is still pending")
+        deadline = clock.now.addingTimeInterval(interval)
         scheduledIntervals.append(interval)
         self.action = action
     }
     func cancel() {
         cancelCount += 1
         action = nil
+        deadline = nil
     }
     func fire() {
         let pending = action
         action = nil
+        deadline = nil
         pending?()
     }
 }
@@ -517,6 +605,8 @@ private final class FakeDiagnostics: RefreshDiagnostics {
 
 @MainActor
 private final class FakeEffects: RefreshSideEffecting {
+    var stopCount = 0
+    func stopSpeaking() { stopCount += 1 }
     var notificationCount = 0
     var spoken: [QuotaSnapshot] = []
     func evaluateNotifications(for snapshot: QuotaSnapshot, referenceDate: Date) { notificationCount += 1 }

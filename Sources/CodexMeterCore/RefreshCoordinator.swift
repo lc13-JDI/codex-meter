@@ -58,6 +58,7 @@ public protocol RefreshDiagnostics: AnyObject {
 public protocol RefreshSideEffecting: AnyObject {
     func evaluateNotifications(for snapshot: QuotaSnapshot, referenceDate: Date)
     func speak(_ snapshot: QuotaSnapshot, referenceDate: Date)
+    func stopSpeaking()
 }
 
 @MainActor
@@ -76,10 +77,10 @@ public final class RefreshCoordinator {
     private let sideEffects: any RefreshSideEffecting
     private let executor: any RefreshExecuting
     private let resolver: SnapshotResolver
-    private let policy: RefreshPolicy
+    private var queryInterval: QueryInterval
     private var gate = RefreshRequestGate()
     private var consecutiveFailures = 0
-    private var pendingVoiceBroadcast = false
+    private var voiceBroadcastEnabled = false
     private var pendingManualRefresh = false
     private var lastFingerprint: QuotaFingerprint?
     private var generation = 0
@@ -94,7 +95,7 @@ public final class RefreshCoordinator {
         sideEffects: any RefreshSideEffecting,
         executor: any RefreshExecuting,
         resolver: SnapshotResolver = SnapshotResolver(),
-        policy: RefreshPolicy = RefreshPolicy()
+        queryInterval: QueryInterval = .fiveMinutes
     ) {
         self.provider = provider
         self.clock = clock
@@ -104,7 +105,7 @@ public final class RefreshCoordinator {
         self.sideEffects = sideEffects
         self.executor = executor
         self.resolver = resolver
-        self.policy = policy
+        self.queryInterval = queryInterval
         self.snapshot = cache.load(at: clock.now) ?? .unavailable()
     }
 
@@ -113,19 +114,20 @@ public final class RefreshCoordinator {
         request(.startup)
     }
 
-    public func requestVoiceBroadcast() {
-        let now = clock.now
-        if gate.isRefreshing {
-            pendingVoiceBroadcast = true
-            request(.voice)
-            return
+    public func setQueryInterval(_ interval: QueryInterval) {
+        guard interval != queryInterval else { return }
+        queryInterval = interval
+        if !isStopped, !isRefreshing {
+            scheduler.cancel()
+            scheduleNextRefresh()
         }
-        guard policy.shouldRefreshForVoice(snapshot: snapshot, now: now) else {
-            sideEffects.speak(snapshot, referenceDate: now)
-            return
+    }
+
+    public func setVoiceBroadcastEnabled(_ enabled: Bool) {
+        voiceBroadcastEnabled = enabled
+        if !enabled {
+            sideEffects.stopSpeaking()
         }
-        pendingVoiceBroadcast = true
-        request(.voice)
     }
 
     public func request(_ trigger: RefreshTrigger) {
@@ -158,7 +160,7 @@ public final class RefreshCoordinator {
     public func stop() {
         isStopped = true
         generation += 1
-        pendingVoiceBroadcast = false
+        setVoiceBroadcastEnabled(false)
         pendingManualRefresh = false
         scheduler.cancel()
         gate.finish()
@@ -203,32 +205,25 @@ public final class RefreshCoordinator {
         if succeeded, resolved.freshness == .fresh {
             sideEffects.evaluateNotifications(for: resolved, referenceDate: attemptedAt)
         }
-        if pendingVoiceBroadcast, succeeded, resolved.freshness == .fresh {
-            pendingVoiceBroadcast = false
-            sideEffects.speak(resolved, referenceDate: attemptedAt)
-        } else {
-            pendingVoiceBroadcast = false
+        if voiceBroadcastEnabled, succeeded, resolved.freshness == .fresh,
+           result.snapshot?.dataUpdatedAt == resolved.dataUpdatedAt {
+            sideEffects.speak(resolved, referenceDate: clock.now)
         }
-        scheduleNextRefresh(quotaChanged: quotaChanged, accessMetrics: result.accessMetrics)
+        diagnostics.recordCompletion(
+            freshness: resolved.freshness,
+            quotaChanged: quotaChanged,
+            accessMetrics: result.accessMetrics,
+            scheduledInterval: queryInterval.seconds
+        )
+        scheduleNextRefresh()
         if pendingManualRefresh {
             pendingManualRefresh = false
             request(.manual)
         }
     }
 
-    private func scheduleNextRefresh(quotaChanged: Bool, accessMetrics: SourceAccessMetrics) {
-        let interval = policy.nextInterval(
-            snapshot: snapshot,
-            quotaChanged: quotaChanged,
-            consecutiveFailures: consecutiveFailures,
-            now: clock.now
-        )
-        diagnostics.recordCompletion(
-            freshness: snapshot.freshness,
-            quotaChanged: quotaChanged,
-            accessMetrics: accessMetrics,
-            scheduledInterval: interval
-        )
+    private func scheduleNextRefresh() {
+        let interval = queryInterval.seconds
         scheduler.schedule(
             after: interval,
             tolerance: min(interval * 0.02, 5)

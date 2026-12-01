@@ -165,9 +165,9 @@ final class StatusItemPresentationTests: XCTestCase {
             CodexMeterAccessibilityID.displayPercentOnly,
             CodexMeterAccessibilityID.displayPercentAndReset,
             CodexMeterAccessibilityID.quitButton,
-            CodexMeterAccessibilityID.voiceInterval(1),
-            CodexMeterAccessibilityID.voiceInterval(5),
-            CodexMeterAccessibilityID.voiceInterval(10)
+            CodexMeterAccessibilityID.queryInterval(1),
+            CodexMeterAccessibilityID.queryInterval(5),
+            CodexMeterAccessibilityID.queryInterval(10)
         ]
 
         XCTAssertEqual(Set(identifiers).count, identifiers.count)

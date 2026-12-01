@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 public enum RefreshTrigger: Sendable, Equatable {
@@ -5,7 +6,6 @@ public enum RefreshTrigger: Sendable, Equatable {
     case scheduled
     case manual
     case wake
-    case voice
 }
 
 public struct QuotaRefreshResult: Sendable {
@@ -37,32 +37,31 @@ public struct QuotaRefreshResult: Sendable {
     }
 }
 
-public struct RefreshPolicy: Sendable {
-    public static let automaticInterval: TimeInterval = 5 * 60
+public enum QueryInterval: Int, CaseIterable, Sendable {
+    case oneMinute = 1
+    case fiveMinutes = 5
+    case tenMinutes = 10
+
+    private static let preferenceKey = "quota.queryIntervalMinutes"
+
+    var seconds: TimeInterval { TimeInterval(rawValue * 60) }
+
+    public static func load(from defaults: UserDefaults) -> Self {
+        guard let value = defaults.object(forKey: preferenceKey) as? NSNumber,
+              CFGetTypeID(value) != CFBooleanGetTypeID(),
+              let minutes = Int(exactly: value),
+              let interval = Self(rawValue: minutes) else { return .fiveMinutes }
+        return interval
+    }
+
+    public func save(to defaults: UserDefaults) {
+        defaults.set(rawValue, forKey: Self.preferenceKey)
+    }
+}
+
+public enum RefreshPolicy {
     public static let staleAfter: TimeInterval = 15 * 60
     public static let failureThreshold = 2
-    public static let voiceSnapshotMaxAge = automaticInterval
-
-    public init() {}
-
-    public func nextInterval(
-        snapshot: QuotaSnapshot,
-        quotaChanged: Bool,
-        consecutiveFailures: Int,
-        now: Date
-    ) -> TimeInterval {
-        Self.automaticInterval
-    }
-
-    public func shouldRefreshForVoice(snapshot: QuotaSnapshot, now: Date) -> Bool {
-        guard snapshot.freshness == .fresh,
-              let lastSuccessfulRefreshAt = snapshot.lastSuccessfulRefreshAt else {
-            return true
-        }
-        return now.timeIntervalSince(lastSuccessfulRefreshAt) > Self.voiceSnapshotMaxAge
-    }
-
-
 }
 
 public struct RefreshRequestGate: Sendable {

@@ -664,25 +664,23 @@ struct ActionsPopover: View {
                 ActionMenuRow(
                     systemImage: store.voiceBroadcastEnabled ? "speaker.slash.fill" : "speaker.wave.2.fill",
                     title: store.voiceBroadcastEnabled ? "关闭播报" : "开启播报",
-                    trailing: store.voiceBroadcastEnabled ? nil : "\(store.voiceBroadcastIntervalMinutes) 分钟"
+                    trailing: nil
                 )
             }
             .buttonStyle(.plain)
             .accessibilityLabel(store.voiceBroadcastEnabled ? "关闭语音播报" : "开启语音播报")
             .accessibilityIdentifier(CodexMeterAccessibilityID.voiceToggle)
 
-            if store.voiceBroadcastEnabled {
-                Divider()
+            Divider()
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("播报间隔")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("查询间隔")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
 
-                    BroadcastIntervalButton(minutes: 1, store: store)
-                    BroadcastIntervalButton(minutes: 5, store: store)
-                    BroadcastIntervalButton(minutes: 10, store: store)
+                ForEach(QueryInterval.allCases, id: \.self) { interval in
+                    QueryIntervalButton(interval: interval, store: store)
                 }
             }
 
@@ -726,23 +724,24 @@ struct StatusItemDisplayModeButton: View {
     }
 }
 
-struct BroadcastIntervalButton: View {
-    let minutes: Int
+struct QueryIntervalButton: View {
+    let interval: QueryInterval
     @ObservedObject var store: QuotaStore
 
     var body: some View {
         Button {
-            store.setVoiceBroadcastInterval(minutes: minutes)
+            store.setQueryInterval(interval)
         } label: {
             ActionMenuRow(
-                systemImage: store.voiceBroadcastIntervalMinutes == minutes ? "checkmark.circle.fill" : "circle",
-                title: "\(minutes) 分钟",
+                systemImage: store.queryInterval == interval ? "checkmark.circle.fill" : "circle",
+                title: "\(interval.rawValue) 分钟",
                 trailing: nil
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("播报间隔 \(minutes) 分钟")
-        .accessibilityIdentifier(CodexMeterAccessibilityID.voiceInterval(minutes))
+        .accessibilityLabel("查询间隔 \(interval.rawValue) 分钟")
+        .accessibilityAddTraits(store.queryInterval == interval ? .isSelected : [])
+        .accessibilityIdentifier(CodexMeterAccessibilityID.queryInterval(interval.rawValue))
     }
 }
 
@@ -954,7 +953,7 @@ private final class RunLoopOneShotScheduler: OneShotScheduling {
     ) {
         cancel()
         let timer = Timer(timeInterval: interval, repeats: false) { _ in
-            Task { @MainActor in action() }
+            MainActor.assumeIsolated { action() }
         }
         timer.tolerance = tolerance
         RunLoop.main.add(timer, forMode: .common)
@@ -1041,11 +1040,10 @@ final class QuotaStore: ObservableObject {
     @Published var isRefreshing = false
     @Published var refreshError: String?
     @Published var referenceDate: Date
-    @Published var voiceBroadcastEnabled = false
-    @Published var voiceBroadcastIntervalMinutes: Int
+    @Published private(set) var voiceBroadcastEnabled = false
+    @Published private(set) var queryInterval: QueryInterval
     @Published var statusItemDisplayMode: StatusItemDisplayMode
 
-    private var voiceTimer: Timer?
     private let preferences: UserDefaults
     private let coordinator: RefreshCoordinator
     private let displayClock: DisplayClock
@@ -1064,6 +1062,7 @@ final class QuotaStore: ObservableObject {
             allowsUserSideEffects: runtimeMode.allowsUserSideEffects,
             formatter: AppRuntime.timeFormatter
         )
+        let interval = QueryInterval.load(from: preferences)
         let coordinator = RefreshCoordinator(
             provider: provider,
             clock: clock,
@@ -1071,7 +1070,8 @@ final class QuotaStore: ObservableObject {
             scheduler: RunLoopOneShotScheduler(),
             diagnostics: diagnostics,
             sideEffects: sideEffects,
-            executor: DispatchRefreshExecutor()
+            executor: DispatchRefreshExecutor(),
+            queryInterval: interval
         )
         let displayClock = DisplayClock(
             clock: clock,
@@ -1085,8 +1085,7 @@ final class QuotaStore: ObservableObject {
         self.snapshot = coordinator.snapshot
         self.referenceDate = displayClock.referenceDate
         self.statusItemDisplayMode = displayModePreference.load()
-        let savedInterval = preferences.integer(forKey: CacheKey.voiceBroadcastIntervalMinutes)
-        self.voiceBroadcastIntervalMinutes = Self.allowedVoiceBroadcastIntervals.contains(savedInterval) ? savedInterval : 1
+        self.queryInterval = interval
         coordinator.onRefreshStateChange = { [weak self] isRefreshing, error in
             self?.isRefreshing = isRefreshing
             self?.refreshError = error
@@ -1115,55 +1114,21 @@ final class QuotaStore: ObservableObject {
     }
 
     func stop() {
-        voiceTimer?.invalidate()
-        voiceTimer = nil
         voiceBroadcastEnabled = false
         coordinator.stop()
         displayClock.stop()
-        sideEffects.stopSpeaking()
     }
 
     func toggleVoiceBroadcast() {
-        if voiceBroadcastEnabled {
-            stopVoiceBroadcast()
-        } else {
-            startVoiceBroadcast()
-        }
+        voiceBroadcastEnabled.toggle()
+        coordinator.setVoiceBroadcastEnabled(voiceBroadcastEnabled)
     }
 
-    private func startVoiceBroadcast() {
-        voiceBroadcastEnabled = true
-        coordinator.requestVoiceBroadcast()
-        scheduleVoiceTimer()
-    }
-
-    private func scheduleVoiceTimer() {
-        voiceTimer?.invalidate()
-        let interval = TimeInterval(voiceBroadcastIntervalMinutes * 60)
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.coordinator.requestVoiceBroadcast()
-            }
-        }
-        timer.tolerance = min(interval * 0.1, 30)
-        RunLoop.main.add(timer, forMode: .common)
-        voiceTimer = timer
-    }
-
-    private func stopVoiceBroadcast() {
-        voiceBroadcastEnabled = false
-        voiceTimer?.invalidate()
-        voiceTimer = nil
-        sideEffects.stopSpeaking()
-    }
-
-    func setVoiceBroadcastInterval(minutes: Int) {
-        guard Self.allowedVoiceBroadcastIntervals.contains(minutes) else { return }
-        voiceBroadcastIntervalMinutes = minutes
-        preferences.set(minutes, forKey: CacheKey.voiceBroadcastIntervalMinutes)
-        if voiceBroadcastEnabled {
-            scheduleVoiceTimer()
-        }
+    func setQueryInterval(_ interval: QueryInterval) {
+        guard queryInterval != interval else { return }
+        queryInterval = interval
+        interval.save(to: preferences)
+        coordinator.setQueryInterval(interval)
     }
 
     func setStatusItemDisplayMode(_ mode: StatusItemDisplayMode) {
@@ -1171,8 +1136,6 @@ final class QuotaStore: ObservableObject {
         statusItemDisplayMode = mode
         displayModePreference.save(mode)
     }
-
-    private static let allowedVoiceBroadcastIntervals = [1, 5, 10]
 }
 
 struct CompositeQuotaProvider: QuotaProviding {
@@ -1480,8 +1443,4 @@ extension QuotaSnapshot {
         }
     }
 
-}
-
-private enum CacheKey {
-    static let voiceBroadcastIntervalMinutes = "voiceBroadcast.intervalMinutes"
 }

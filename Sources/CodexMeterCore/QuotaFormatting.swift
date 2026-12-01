@@ -149,7 +149,7 @@ public enum CodexMeterAccessibilityID {
     public static let displayPercentOnly = "codexMeter.displayMode.percentOnly"
     public static let displayPercentAndReset = "codexMeter.displayMode.percentAndReset"
     public static let quitButton = "codexMeter.quitButton"
-    public static func voiceInterval(_ minutes: Int) -> String {
-        "codexMeter.voiceInterval.\(minutes)"
+    public static func queryInterval(_ minutes: Int) -> String {
+        "codexMeter.queryInterval.\(minutes)"
     }
 }

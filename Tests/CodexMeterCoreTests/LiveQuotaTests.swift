@@ -57,13 +57,13 @@ final class LiveQuotaTests: XCTestCase {
         let local = CountingProvider()
         let live = CountingProvider()
         let provider = OnDemandQuotaProvider(local: local, live: live)
-        for trigger in [RefreshTrigger.startup, .scheduled, .wake, .voice] {
+        for trigger in [RefreshTrigger.startup, .scheduled, .wake] {
             _ = provider.refresh(at: now, trigger: trigger)
         }
         XCTAssertEqual(local.count, 0)
-        XCTAssertEqual(live.count, 4)
+        XCTAssertEqual(live.count, 3)
         _ = provider.refresh(at: now, trigger: .manual)
-        XCTAssertEqual(live.count, 5)
+        XCTAssertEqual(live.count, 4)
         XCTAssertEqual(local.count, 0)
     }
 
