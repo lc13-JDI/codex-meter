@@ -3,6 +3,10 @@ import XCTest
 @testable import CodexMeterCore
 
 final class RuntimeModeTests: XCTestCase {
+    func testProductionKeepsOriginalQuotaPreferencesDomain() {
+        XCTAssertEqual(RuntimeMode.production.preferencesSuiteName, "app.codex-meter.prototype")
+    }
+
     func testDiagnosticsHomeAloneSelectsDiagnosticsAndDisablesSideEffects() {
         let mode = RuntimeMode.resolved(
             environment: ["CODEX_METER_DIAGNOSTICS_HOME": " /tmp/artificial-home "],

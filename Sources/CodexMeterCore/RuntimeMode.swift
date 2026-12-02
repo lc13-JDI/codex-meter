@@ -30,7 +30,8 @@ public enum RuntimeMode: Sendable, Equatable {
     public var preferencesSuiteName: String? {
         switch self {
         case .production:
-            return nil
+            // Keep the original quota preferences and snapshot across the bundle ID change.
+            return "app.codex-meter.prototype"
         case let .diagnostics(id):
             return "app.codex-meter.prototype.diagnostics.\(id.uuidString)"
         case let .tests(id):
@@ -38,10 +39,10 @@ public enum RuntimeMode: Sendable, Equatable {
         }
     }
 
-    public func makeUserDefaults(production: UserDefaults = .standard) -> UserDefaults {
-        guard let preferencesSuiteName else { return production }
+    public func makeUserDefaults(production: UserDefaults? = nil) -> UserDefaults {
+        if self == .production, let production { return production }
         guard let defaults = UserDefaults(suiteName: preferencesSuiteName) else {
-            preconditionFailure("Unable to create isolated UserDefaults suite")
+            preconditionFailure("Unable to create Codex Meter preferences suite")
         }
         return defaults
     }

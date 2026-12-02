@@ -31,6 +31,17 @@ private enum AppRuntime {
 }
 
 @main
+private enum CodexMeterLauncher {
+    static func main() {
+        // Unbundled SwiftPM executables are tracked by path as separate menu bar apps.
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            FileHandle.standardError.write(Data("请使用 scripts/build-app.sh 构建，再用 scripts/restart.sh 启动 Codex Meter.app。\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+        CodexMeterApp.main()
+    }
+}
+
 struct CodexMeterApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 

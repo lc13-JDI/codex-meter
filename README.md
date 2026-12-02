@@ -31,7 +31,7 @@ Meter 按账户实际返回的额度显示。两项都有时优先显示 5 小�
 
    ```sh
    ./scripts/build-app.sh
-   open "build/Codex Meter.app"
+   open -a Finder "build/Codex Meter.app"
    ```
 
 打开后到**屏幕右上角的菜单栏**找额度标签。点一下标签会查询最新额度。以后双击 `build` 目录里的 **Codex Meter.app** 就能启动，也可以把它拖到“应用程序”文件夹。更新时先退出 Meter，用新源码重新运行构建脚本，再打开新版本。如果之前把应用拖到了“应用程序”，记得替换那里的一份。
