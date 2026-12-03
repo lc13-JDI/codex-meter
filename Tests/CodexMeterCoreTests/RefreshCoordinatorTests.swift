@@ -30,6 +30,22 @@ final class RefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.effects.spoken.count, 2)
     }
 
+    func testOpeningPanelJoinsRunningReadAndOpensAFreshReadWhenIdle() {
+        let fixture = makeFixture(results: [successResult(), successResult()])
+        fixture.coordinator.setVoiceBroadcastEnabled(true)
+        fixture.coordinator.start()
+        fixture.coordinator.request(.panelOpen)
+        fixture.coordinator.request(.panelOpen)
+        fixture.executor.completeNext()
+        XCTAssertEqual(fixture.executor.pendingCount, 0)
+        XCTAssertEqual(fixture.effects.spoken.count, 1)
+
+        fixture.coordinator.request(.panelOpen)
+        fixture.executor.completeNext()
+        XCTAssertEqual(fixture.provider.triggers, [.startup, .panelOpen])
+        XCTAssertEqual(fixture.effects.spoken.count, 2)
+    }
+
     func testManualRefreshPublishesNewWeeklyRecordAfterRunningRead() {
         let fixture = makeFixture(results: [weeklyResult(used: 34), weeklyResult(used: 35, secondsLater: 1)])
         fixture.coordinator.start()

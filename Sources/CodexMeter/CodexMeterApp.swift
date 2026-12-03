@@ -219,7 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             panelWindow.makeKeyAndOrderFront(nil)
             startOutsideClickMonitor()
-            quotaStore.refresh(trigger: .manual)
+            quotaStore.refresh(trigger: .panelOpen)
         }
     }
 

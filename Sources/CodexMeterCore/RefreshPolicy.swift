@@ -4,6 +4,7 @@ import Foundation
 public enum RefreshTrigger: Sendable, Equatable {
     case startup
     case scheduled
+    case panelOpen
     case manual
     case wake
 }

@@ -7,15 +7,41 @@ public enum QuotaQueryError: Error, LocalizedError, Sendable {
     case timedOut
     case invalidResponse
     case serviceUnavailable
+    case transientConnection
+    case signInRequired
+    case accessDenied
+    case rateLimited
 
     public var errorDescription: String? {
         switch self {
         case .executableUnavailable: return "未找到本机 Codex，请先安装或启动 Codex"
         case .timedOut: return "查询超时，请检查网络后重试"
         case .invalidResponse: return "额度响应无效，请更新 Codex 后重试"
+        case .signInRequired: return "登录已失效，请重新登录 Codex"
+        case .accessDenied: return "额度服务拒绝访问，请检查账户权限或网络"
+        case .rateLimited: return "额度服务请求过于频繁，请稍后刷新"
+        case .transientConnection: return "额度服务暂时连不上，请稍后重试或检查代理"
         case .serviceUnavailable: return "查询失败，请确认 Codex 已登录并检查网络"
         }
     }
+    // Only return fixed messages to the UI. Server diagnostics can contain private details.
+    fileprivate static func rpcError(_ object: Any) -> Self {
+        guard let error = object as? [String: Any] else { return .serviceUnavailable }
+        let message = (error["message"] as? String ?? "").lowercased()
+        let data = error["data"] as? [String: Any]
+        let status = data?["httpStatusCode"] as? Int ?? error["code"] as? Int
+        func mentions(_ code: Int, _ reason: String) -> Bool {
+            status == code || message.contains("status \(code)") || message.contains("\(code) \(reason)")
+        }
+        if mentions(401, "unauthorized") { return .signInRequired }
+        if mentions(403, "forbidden") { return .accessDenied }
+        if mentions(429, "too many requests") { return .rateLimited }
+        if mentions(502, "bad gateway") || mentions(503, "service unavailable")
+            || mentions(504, "gateway timeout") || message.contains("error sending request")
+            || message.contains("connection reset") { return .transientConnection }
+        return .serviceUnavailable
+    }
+
 }
 
 public protocol AppServerQueryRunning: Sendable {
@@ -25,7 +51,7 @@ public protocol AppServerQueryRunning: Sendable {
 /// Only the documented initialization handshake and read-only quota method are sent.
 public struct AppServerQueryRunner: AppServerQueryRunning {
     public let timeout: TimeInterval
-    public init(timeout: TimeInterval = 12) { self.timeout = timeout }
+    public init(timeout: TimeInterval = 30) { self.timeout = timeout }
 
     public func readRateLimits(executableURL: URL) throws -> Data {
         guard timeout.isFinite, timeout > 0 else { throw QuotaQueryError.timedOut }
@@ -62,25 +88,26 @@ public struct AppServerQueryRunner: AppServerQueryRunning {
             do { try input.fileHandleForWriting.write(contentsOf: data) }
             catch { throw QuotaQueryError.serviceUnavailable }
         }
-        func response(id: Int) throws -> [String: Any] {
+        func response(id: Int, until responseDeadline: TimeInterval) throws -> [String: Any] {
             while true {
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     let line = Data(buffer[..<newline])
                     buffer.removeSubrange(...newline)
                     guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                           let responseID = object["id"] as? Int, responseID == id else { continue }
-                    guard object["error"] == nil else { throw QuotaQueryError.serviceUnavailable }
+                    if let error = object["error"] { throw QuotaQueryError.rpcError(error) }
                     guard let result = object["result"] as? [String: Any] else { throw QuotaQueryError.invalidResponse }
                     return result
                 }
-                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                let remaining = responseDeadline - ProcessInfo.processInfo.systemUptime
                 guard remaining > 0 else { throw QuotaQueryError.timedOut }
                 var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                let ready = Darwin.poll(&descriptor, 1, Int32(min(remaining * 1000, 12_000).rounded(.up)))
+                let ready = Darwin.poll(&descriptor, 1, Int32(min(remaining * 1000, Double(Int32.max)).rounded(.up)))
                 if ready < 0, errno == EINTR { continue }
                 guard ready > 0 else { throw ready == 0 ? QuotaQueryError.timedOut : QuotaQueryError.serviceUnavailable }
                 var bytes = [UInt8](repeating: 0, count: 8192)
                 let count = Darwin.read(descriptor.fd, &bytes, bytes.count)
+                if count < 0, errno == EINTR { continue }
                 guard count > 0 else { throw QuotaQueryError.serviceUnavailable }
                 totalBytes += count
                 guard totalBytes <= 512 * 1024 else { throw QuotaQueryError.invalidResponse }
@@ -90,10 +117,19 @@ public struct AppServerQueryRunner: AppServerQueryRunning {
         try send(["id": 1, "method": "initialize", "params": [
             "clientInfo": ["name": "codex_meter", "title": "Codex Meter", "version": "0.1.0"]
         ]])
-        _ = try response(id: 1)
+        _ = try response(id: 1, until: min(deadline, ProcessInfo.processInfo.systemUptime + 8))
         try send(["method": "initialized", "params": [:]])
-        try send(["id": 2, "method": "account/rateLimits/read"])
-        return try JSONSerialization.data(withJSONObject: response(id: 2))
+        func readQuota(id: Int) throws -> Data {
+            try send(["id": id, "method": "account/rateLimits/read"])
+            return try JSONSerialization.data(withJSONObject: response(id: id, until: deadline))
+        }
+        do {
+            return try readQuota(id: 2)
+        } catch QuotaQueryError.transientConnection where deadline - ProcessInfo.processInfo.systemUptime > timeout / 2 {
+            // Retry a short-lived transport failure once within the original deadline.
+            Thread.sleep(forTimeInterval: min(0.25, timeout / 8))
+            return try readQuota(id: 3)
+        }
     }
 }
 
@@ -177,16 +213,21 @@ public struct CodexExecutableLocator: Sendable {
 
 public struct AppServerQuotaClient: Sendable {
     private let runner: any AppServerQueryRunning
-    private let executableURL: URL?
+    private let locateExecutable: @Sendable () -> URL?
 
-    public init(runner: any AppServerQueryRunning = AppServerQueryRunner(), executableURL: URL? = CodexExecutableLocator().locate()) {
+    public init(runner: any AppServerQueryRunning = AppServerQueryRunner(),
+                locateExecutable: @escaping @Sendable () -> URL? = { CodexExecutableLocator().locate() }) {
         self.runner = runner
-        self.executableURL = executableURL
+        self.locateExecutable = locateExecutable
+    }
+
+    public init(runner: any AppServerQueryRunning = AppServerQueryRunner(), executableURL: URL?) {
+        self.init(runner: runner, locateExecutable: { executableURL })
     }
 
     public func refresh(at date: Date) -> QuotaRefreshResult {
         do {
-            guard let executableURL else { throw QuotaQueryError.executableUnavailable }
+            guard let executableURL = locateExecutable() else { throw QuotaQueryError.executableUnavailable }
             let data = try runner.readRateLimits(executableURL: executableURL)
             let record = try AppServerQuotaParser().record(from: data, observedAt: date)
             return QuotaRefreshResult(

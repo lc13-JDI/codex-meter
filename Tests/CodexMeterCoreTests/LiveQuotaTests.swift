@@ -57,13 +57,13 @@ final class LiveQuotaTests: XCTestCase {
         let local = CountingProvider()
         let live = CountingProvider()
         let provider = OnDemandQuotaProvider(local: local, live: live)
-        for trigger in [RefreshTrigger.startup, .scheduled, .wake] {
+        for trigger in [RefreshTrigger.startup, .scheduled, .wake, .panelOpen] {
             _ = provider.refresh(at: now, trigger: trigger)
         }
         XCTAssertEqual(local.count, 0)
-        XCTAssertEqual(live.count, 3)
-        _ = provider.refresh(at: now, trigger: .manual)
         XCTAssertEqual(live.count, 4)
+        _ = provider.refresh(at: now, trigger: .manual)
+        XCTAssertEqual(live.count, 5)
         XCTAssertEqual(local.count, 0)
     }
 
@@ -127,6 +127,57 @@ final class LiveQuotaTests: XCTestCase {
             let result = client.refresh(at: now)
             XCTAssertNil(result.snapshot)
             XCTAssertFalse(result.failureDescription?.contains("private server error") ?? true)
+        }
+    }
+
+    private let handshake = """
+    #!/bin/sh
+    IFS= read -r init
+    echo '{"id":1,"result":{}}'
+    IFS= read -r ready
+    IFS= read -r query
+    """
+
+    func testTransientFailureRecoversWithOneRetryOnTheSameSession() throws {
+        let json = String(decoding: try response(used: 50), as: UTF8.self)
+        let script = handshake + "\n" + """
+        echo '{"id":2,"error":{"code":-32603,"message":"error sending request"}}'
+        IFS= read -r retry
+        case "$retry" in *'"id":3'*) ;; *) exit 9 ;; esac
+        echo '{"id":3,"result":\(json)}'
+        """
+        try withExecutable(script) { url in
+            let client = AppServerQuotaClient(runner: AppServerQueryRunner(timeout: 2), executableURL: url)
+            let result = client.refresh(at: now)
+            XCTAssertNil(result.failureDescription)
+            XCTAssertEqual(result.snapshot?.remainingPercent, 50)
+        }
+    }
+
+    func testErrorsAreSanitizedAndOnlyTransientFailuresRetry() throws {
+        for (code, expected) in [(401, QuotaQueryError.signInRequired), (403, .accessDenied),
+                                 (429, .rateLimited), (503, .transientConnection)] {
+            let tail = code == 503
+                ? "IFS= read -r retry\necho '{\"id\":3,\"error\":{\"code\":503}}'\n"
+                : ""
+            // Any unexpected follow-up would receive a success instead of the expected failure.
+            let script = handshake + "\necho '{\"id\":2,\"error\":{\"code\":\(code),\"message\":\"private\"}}'\n"
+                + tail + "IFS= read -r extra\necho '{\"id\":3,\"result\":{}}'\n"
+            try withExecutable(script) { url in
+                XCTAssertThrowsError(try AppServerQueryRunner(timeout: 2).readRateLimits(executableURL: url)) {
+                    XCTAssertEqual($0 as? QuotaQueryError, expected)
+                }
+            }
+        }
+    }
+
+    func testSlowQuotaResponseUsesQueryBudget() throws {
+        let script = handshake + "\nsleep 0.2\necho '{\"id\":2,\"result\":{}}'\n"
+        try withExecutable(script) { url in
+            XCTAssertNoThrow(try AppServerQueryRunner(timeout: 1).readRateLimits(executableURL: url))
+            XCTAssertThrowsError(try AppServerQueryRunner(timeout: 0.1).readRateLimits(executableURL: url)) {
+                XCTAssertEqual($0 as? QuotaQueryError, .timedOut)
+            }
         }
     }
 
